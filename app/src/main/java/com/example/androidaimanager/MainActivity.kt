@@ -8,7 +8,6 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -22,6 +21,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -75,6 +76,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
     var userInput by rememberSaveable { mutableStateOf("") }
     var showLogs by rememberSaveable { mutableStateOf(false) }
     var showHistory by rememberSaveable { mutableStateOf(false) }
+    var showModelsDialog by rememberSaveable { mutableStateOf(false) }
     var showDeleteConfirm by rememberSaveable { mutableStateOf(false) }
     var showFullScreenLogs by remember { mutableStateOf(false) }
     var fullScreenText by remember { mutableStateOf<String?>(null) }
@@ -89,10 +91,10 @@ fun AiChatScreen(viewModel: AiViewModel) {
     val pendingCommand by viewModel.pendingCommand.collectAsState()
     val isRootAvailable by viewModel.isRootAvailable.collectAsState()
     val isShizukuReady by viewModel.isShizukuReady.collectAsState()
+    val availableModels by viewModel.availableModels.collectAsState()
 
     val isImeVisible = WindowInsets.isImeVisible
 
-    // --- УМНАЯ ПРОКРУТКА ДЛЯ МАЛЕНЬКОГО ОКНА ЛОГОВ ---
     var wasAtBottomSmall by remember { mutableStateOf(true) }
     LaunchedEffect(logListState.layoutInfo) {
         if (!logListState.isScrollInProgress) {
@@ -106,32 +108,53 @@ fun AiChatScreen(viewModel: AiViewModel) {
         }
     }
 
-    // Автоскролл чата вниз при новых сообщениях
     LaunchedEffect(chatMessages.size) {
         if (chatMessages.isNotEmpty()) chatListState.animateScrollToItem(chatMessages.size - 1)
     }
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
 
-        // 1. ВЕРХНЯЯ ПАНЕЛЬ
+        // ВЕРХНЯЯ ПАНЕЛЬ
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (isAiReady) "Model" else "Model (Init)", style = MaterialTheme.typography.labelMedium, color = if (isAiReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
+                Text(if (isAiReady) "Model Ready" else "No Model", style = MaterialTheme.typography.labelMedium, color = if (isAiReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
                 Text("Root", style = MaterialTheme.typography.labelMedium, color = if (isRootAvailable) Color(0xFF4CAF50) else Color.Gray)
                 Text("Shizuku", style = MaterialTheme.typography.labelMedium, color = if (isShizukuReady) Color(0xFF2196F3) else Color.Gray)
             }
             Row {
+                IconButton(onClick = { showModelsDialog = true }) { Icon(Icons.Default.Settings, contentDescription = "Models Manager", tint = MaterialTheme.colorScheme.primary) }
                 IconButton(onClick = { showHistory = true }) { Icon(Icons.Default.Menu, contentDescription = "History") }
                 IconButton(onClick = { showLogs = !showLogs }) { Icon(Icons.Default.List, contentDescription = "Logs", tint = if (showLogs) MaterialTheme.colorScheme.primary else Color.Gray) }
                 IconButton(onClick = { showDeleteConfirm = true }) { Icon(Icons.Default.Delete, contentDescription = "Delete Chat", tint = Color.Red) }
             }
         }
 
-        // 2. ЧАТ (С ИСПРАВЛЕННЫМИ ОТСТУПАМИ)
+        // Предупреждение, если модель не загружена
+        if (!isAiReady) {
+            Surface(
+                modifier = Modifier.fillMaxWidth().padding(8.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("ИИ не выбран или не скачан. Нажмите кнопку настройки, чтобы скачать модель.", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = { showModelsDialog = true }) {
+                        Text("Модели")
+                    }
+                }
+            }
+        }
+
+        // ЧАТ
         LazyColumn(
             state = chatListState,
             modifier = Modifier
@@ -146,7 +169,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
             }
         }
 
-        // 3. ПОЛЕ ВВОДА И КНОПКА STOP/SEND
+        // ПОЛЕ ВВОДА
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -156,7 +179,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
         ) {
             OutlinedTextField(
                 value = userInput, onValueChange = { userInput = it },
-                placeholder = { Text("Type a command or question...") },
+                placeholder = { Text(if (isAiReady) "Type a command or question..." else "Download a model first...") },
                 modifier = Modifier.weight(1f), enabled = isAiReady && !isGenerating
             )
             Spacer(Modifier.width(8.dp))
@@ -178,7 +201,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
             }
         }
 
-        // 4. МАЛЕНЬКОЕ ОКНО ЛОГОВ
+        // МАЛЕНЬКОЕ ОКНО ЛОГОВ
         if (showLogs && !isImeVisible) {
             Surface(
                 modifier = Modifier
@@ -208,6 +231,69 @@ fun AiChatScreen(viewModel: AiViewModel) {
         }
     }
 
+    // --- ДИАЛОГ УПРАВЛЕНИЯ МОДЕЛЯМИ ---
+    if (showModelsDialog) {
+        Dialog(onDismissRequest = { showModelsDialog = false }) {
+            Surface(modifier = Modifier.fillMaxWidth().wrapContentHeight(), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Управление ИИ моделями", style = MaterialTheme.typography.titleLarge)
+                        IconButton(onClick = { showModelsDialog = false }) { Icon(Icons.Default.Close, contentDescription = "Close") }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Выберите модель для скачивания или активации:", style = MaterialTheme.typography.bodyMedium, color = Color.Gray)
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.height(300.dp)) {
+                        items(availableModels) { model ->
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(text = model.name, style = MaterialTheme.typography.titleMedium)
+                                    Text(text = model.sizeDesc, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                                    Spacer(modifier = Modifier.height(8.dp))
+
+                                    if (model.isDownloading) {
+                                        LinearProgressIndicator(progress = { model.downloadProgress }, modifier = Modifier.fillMaxWidth())
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(text = "Скачивание: ${(model.downloadProgress * 100).toInt()}%", fontSize = 12.sp)
+                                    } else {
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                                            if (model.isDownloaded) {
+                                                Button(
+                                                    onClick = { viewModel.loadModel(model.fileName); showModelsDialog = false },
+                                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                                                    modifier = Modifier.padding(end = 8.dp)
+                                                ) {
+                                                    Text("Активировать")
+                                                }
+                                                OutlinedButton(
+                                                    onClick = { viewModel.deleteModel(model.fileName) },
+                                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.Red)
+                                                ) {
+                                                    Text("Удалить")
+                                                }
+                                            } else {
+                                                Button(
+                                                    onClick = { viewModel.downloadModel(model.id) }
+                                                ) {
+                                                    Text("Скачать")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // --- ПОЛНОЭКРАННЫЙ ПРОСМОТР ЛОГОВ ---
     if (showFullScreenLogs) {
         val clipboardManager = LocalClipboardManager.current
@@ -217,7 +303,6 @@ fun AiChatScreen(viewModel: AiViewModel) {
         var wasAtBottomFull by remember { mutableStateOf(true) }
 
         LaunchedEffect(Unit) {
-            // ИСПОЛЬЗУЕМ ПРАВИЛЬНЫЙ snapshotFlow ИЗ КОМПОУЗА
             snapshotFlow { vScroll.maxValue }.first { it > 0 }
             vScroll.scrollTo(vScroll.maxValue)
             wasAtBottomFull = true
@@ -300,7 +385,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
         }
     }
 
-    // --- ОСТАЛЬНЫЕ ДИАЛОГИ ---
+    // --- ДИАЛОГ ПОДТВЕРЖДЕНИЯ КОМАНДЫ ---
     if (pendingCommand != null) {
         AlertDialog(
             onDismissRequest = { viewModel.cancelCommand() },
@@ -311,6 +396,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
         )
     }
 
+    // --- ДИАЛОГ УДАЛЕНИЯ ЧАТА ---
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
@@ -321,6 +407,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
         )
     }
 
+    // --- ИСТОРИЯ ЧАТОВ ---
     if (showHistory) {
         var isSelectionMode by remember { mutableStateOf(false) }
         var selectedChatIds by remember { mutableStateOf(setOf<String>()) }

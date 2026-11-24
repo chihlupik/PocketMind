@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -16,7 +17,10 @@ import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuRemoteProcess
 import java.io.BufferedReader
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -28,6 +32,17 @@ data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
     val role: ChatRole,
     val text: String
+)
+
+data class AiModelInfo(
+    val id: String,
+    val name: String,
+    val sizeDesc: String,
+    val fileName: String,
+    val url: String,
+    val isDownloaded: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val isDownloading: Boolean = false
 )
 
 class AiViewModel(application: Application) : AndroidViewModel(application) {
@@ -62,9 +77,37 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
     private val _isShizukuReady = MutableStateFlow(false)
     val isShizukuReady: StateFlow<Boolean> = _isShizukuReady
 
+    private val _availableModels = MutableStateFlow<List<AiModelInfo>>(
+        listOf(
+            AiModelInfo(
+                id = "qwen_0.5b",
+                name = "Qwen 2.5 (0.5B) — Маленькая",
+                sizeDesc = "~350 МБ (Быстрая, для слабых устройств)",
+                fileName = "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+                url = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+            ),
+            AiModelInfo(
+                id = "qwen_1.5b",
+                name = "Qwen 2.5 (1.5B) — Средняя",
+                sizeDesc = "~980 МБ (Оптимальный баланс ума и скорости)",
+                fileName = "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                url = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+            ),
+            AiModelInfo(
+                id = "qwen_3b",
+                name = "Qwen 2.5 (3B) — Большая",
+                sizeDesc = "~1.9 ГБ (Высокая точность, требует 4+ ГБ RAM)",
+                fileName = "qwen2.5-3b-instruct-q4_k_m.gguf",
+                url = "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf"
+            )
+        )
+    )
+    val availableModels: StateFlow<List<AiModelInfo>> = _availableModels
+
     private var currentDir: String = "/storage/emulated/0"
     private val stopRequested = AtomicBoolean(false)
     private var generationJob: Job? = null
+    private var downloadJob: Job? = null
 
     private var currentGenerationId = 0
     private var generatingSessionId: String? = null
@@ -87,11 +130,146 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
             _isRootAvailable.value = hasRoot
             addLog("[App] Root available: ${if (hasRoot) "YES" else "NO"}")
 
-            initAiModel()
             initShizuku()
+            updateModelStatuses()
+            tryAutoLoadAnyModel()
             loadHistoryAndStartNewChat()
         } catch (e: Throwable) {
             addLog("[App] FATAL: ${e.localizedMessage}")
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        try {
+            stopGeneration()
+            freeModelNative()
+            addLog("[App] Native model released in onCleared")
+        } catch (e: Throwable) {
+            addLog("[App] Error releasing model: ${e.localizedMessage}")
+        }
+    }
+
+    private fun updateModelStatuses() {
+        val filesDir = getApplication<Application>().filesDir
+        val updated = _availableModels.value.map { model ->
+            val file = File(filesDir, model.fileName)
+            model.copy(isDownloaded = file.exists() && file.length() > 0L)
+        }
+        _availableModels.value = updated
+    }
+
+    private fun tryAutoLoadAnyModel() {
+        val filesDir = getApplication<Application>().filesDir
+        // Исправлено с model.fileName на it.fileName
+        val downloadedModel = _availableModels.value.find { File(filesDir, it.fileName).exists() }
+        if (downloadedModel != null) {
+            loadModel(downloadedModel.fileName)
+        } else {
+            addLog("[App] No models downloaded yet. Please download a model from the menu.")
+            _isAiReady.value = false
+        }
+    }
+
+    fun downloadModel(modelId: String) {
+        val model = _availableModels.value.find { it.id == modelId } ?: return
+        if (model.isDownloading) return
+
+        downloadJob?.cancel()
+        downloadJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                updateModelState(modelId, isDownloading = true, progress = 0f)
+                addLog("[App] Starting download: ${model.name}")
+
+                val url = URL(model.url)
+                val connection = url.openConnection() as HttpURLConnection
+                connection.connect()
+
+                val fileLength = connection.contentLength
+                val outputFile = File(getApplication<Application>().filesDir, model.fileName)
+                val input = connection.inputStream
+                val output = FileOutputStream(outputFile)
+
+                val data = ByteArray(8192)
+                var total: Long = 0
+                var count: Int
+
+                while (input.read(data).also { count = it } != -1) {
+                    if (!isActive) {
+                        input.close()
+                        output.close()
+                        return@launch
+                    }
+                    total += count.toLong()
+                    if (fileLength > 0) {
+                        val progress = total.toFloat() / fileLength.toFloat()
+                        updateModelState(modelId, isDownloading = true, progress = progress)
+                    }
+                    output.write(data, 0, count)
+                }
+
+                output.flush()
+                output.close()
+                input.close()
+
+                addLog("[App] Model downloaded successfully: ${model.fileName}")
+                updateModelState(modelId, isDownloaded = true, isDownloading = false, progress = 1f)
+                loadModel(model.fileName)
+
+            } catch (e: Exception) {
+                addLog("[App] Download error: ${e.localizedMessage}")
+                updateModelState(modelId, isDownloading = false, progress = 0f)
+            }
+        }
+    }
+
+    private fun updateModelState(modelId: String, isDownloaded: Boolean? = null, isDownloading: Boolean? = null, progress: Float? = null) {
+        _availableModels.value = _availableModels.value.map { m ->
+            if (m.id == modelId) {
+                m.copy(
+                    isDownloaded = isDownloaded ?: m.isDownloaded,
+                    isDownloading = isDownloading ?: m.isDownloading,
+                    downloadProgress = progress ?: m.downloadProgress
+                )
+            } else m
+        }
+    }
+
+    fun deleteModel(fileName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = File(getApplication<Application>().filesDir, fileName)
+            if (file.exists()) {
+                file.delete()
+                addLog("[App] Deleted model file: $fileName")
+                if (_isAiReady.value) {
+                    freeModelNative()
+                    _isAiReady.value = false
+                }
+                updateModelStatuses()
+            }
+        }
+    }
+
+    fun loadModel(fileName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val modelFile = File(getApplication<Application>().filesDir, fileName)
+            if (!modelFile.exists() || modelFile.length() == 0L) {
+                addLog("[App] Cannot load model: file not found or empty.")
+                _isAiReady.value = false
+                return@launch
+            }
+
+            val sizeMB = modelFile.length() / (1024 * 1024)
+            addLog("[App] Loading Model: ${modelFile.name} ($sizeMB MB)")
+
+            _isAiReady.value = try {
+                val success = initModelNative(modelFile.absolutePath)
+                if (success) addLog("[App] Model initialized successfully") else addLog("[App] Model init failed")
+                success
+            } catch (e: Throwable) {
+                addLog("[App] Native init error: ${e.localizedMessage}")
+                false
+            }
         }
     }
 
@@ -214,42 +392,6 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun initAiModel() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val modelName = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
-            val modelFile = File(getApplication<Application>().filesDir, modelName)
-
-            if (!modelFile.exists()) {
-                addLog("[App] Model not found. Copying from assets...")
-                try {
-                    getApplication<Application>().assets.open(modelName).copyTo(modelFile.outputStream())
-                    addLog("[App] Model copied successfully.")
-                } catch (e: Exception) {
-                    addLog("[App] FATAL: Model copy failed: ${e.localizedMessage}")
-                    return@launch
-                }
-            }
-
-            if (modelFile.length() == 0L) {
-                addLog("[App] FATAL: Model file is empty (0 bytes)! Corrupted.")
-                _isAiReady.value = false
-                return@launch
-            }
-
-            val sizeMB = modelFile.length() / (1024 * 1024)
-            addLog("[App] Loading Model: ${modelFile.name} ($sizeMB MB)")
-
-            _isAiReady.value = try {
-                val success = initModelNative(modelFile.absolutePath)
-                if (success) addLog("[App] Model initialized successfully") else addLog("[App] Model init failed")
-                success
-            } catch (e: Throwable) {
-                addLog("[App] Native init error: ${e.localizedMessage}")
-                false
-            }
-        }
-    }
-
     fun processCommand(input: String) {
         val trimmedInput = input.trim()
         if (trimmedInput.isEmpty()) return
@@ -264,7 +406,7 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
         appendMessage(ChatRole.USER, trimmedInput)
 
         val directCommands = listOf("dumpsys", "logcat", "pm ", "am ", "settings ", "getprop", "cat ", "ls ", "find ", "grep ", "wc ", "head ", "tail ", "df ", "du ", "top ", "ps ", "netstat ", "ip ", "ping ", "exec ", "sh ", "curl ")
-        val isDirectCommand = directCommands.any { trimmedInput.startsWith(it, ignoreCase = true) } || trimmedInput.startsWith("`") || trimmedInput.contains(" | ")
+        val isDirectCommand = directCommands.any { trimmedInput.startsWith(it, ignoreCase = false) } || trimmedInput.startsWith("`") || trimmedInput.contains(" | ")
 
         when {
             isDirectCommand -> {
@@ -291,27 +433,16 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
         val skillsBlock = if (skills.isEmpty()) "User skills: none.\n" else "User skills: ${skills.joinToString(", ") { it.name }}.\nIMPORTANT: If user asks to use a skill, reply EXACTLY: EXEC: use skill <name> [args]\n"
 
         return "<|im_start|>system\n" +
-                "You are PocketMind, an AI shell agent on ANDROID (NOT Linux).\nPrivileges: $privilegeText\n$skillsBlock\n" +
-                "MODES:\n1) CONVERSATION: greetings, questions, explanations -> plain text. NEVER use EXEC:.\n" +
-                "2) EXECUTION: user wants action -> reply EXACTLY ONE line: EXEC: <shell command>\n\n" +
-                "RULES:\n- NO Linux tools: sudo, apt, systemctl, free, df, /home, /tmp.\n- For file paths use /sdcard/.\n" +
-                "- To write text to a file use echo \"text\" > /sdcard/file.txt. NEVER use touch for text.\n" +
-                "- Use curl for HTTP requests. NEVER use grep or sed after curl.\n" +
-                "- To list files in a directory, use 'ls -la /sdcard/path'. NEVER use df to list files.\n" +
-                "- CRITICAL: If lacking privileges, DO NOT run (dumpsys, pm, am, ps, top). Explain in plain text.\n" +
-                "- DO NOT use curl to fetch system information. Use local files.\n\n" +
-                "ANDROID CHEAT SHEET:\n- Battery: dumpsys battery\n- RAM: cat /proc/meminfo | grep MemAvailable\n" +
-                "- Storage: df -h /sdcard\n- Uptime: cat /proc/uptime\n- Local IP: ip addr show wlan0\n" +
-                "- CPU Info: cat /proc/cpuinfo\n" +
-                "- List files: ls -la /sdcard/Download/\n- Read file: cat /sdcard/Download/file.txt\n" +
-                "- Write file: echo \"text\" > /sdcard/Download/file.txt\n- Network: curl -s <url>\n\n" +
-                "Examples:\nuser: hi\nassistant: Hello! How can I help you today?\n" +
-                "user: how much RAM is free?\nassistant: EXEC: cat /proc/meminfo | grep MemAvailable\n" +
-                "user: show cpu info\nassistant: EXEC: cat /proc/cpuinfo\n" +
-                "user: get my IP\nassistant: EXEC: curl -s https://api.ipify.org\n" +
-                "user: create test.txt with \"Hello\"\nassistant: EXEC: echo \"Hello\" > /sdcard/Download/test.txt\n" +
-                "user: show files in Downloads folder\nassistant: EXEC: ls -la /sdcard/Download/\n" +
-                "user: show processes\nassistant: I cannot list system processes because that requires Root or Shizuku privileges.\n" +
+                "You are PocketMind, an intelligent AI shell assistant running inside a local environment on Android.\n" +
+                "Privileges: $privilegeText\n$skillsBlock\n" +
+                "You operate in two modes:\n" +
+                "1. CONVERSATION: For greetings, explanations, questions, or general discussions, reply with standard conversational text in the user's language. NEVER use the EXEC: prefix.\n" +
+                "2. EXECUTION: When the user requests a practical action or system check, output ONLY ONE line starting with the exact prefix 'EXEC: ' followed by a valid Unix/Toybox shell command suitable for Android.\n\n" +
+                "GUIDELINES:\n" +
+                "- You are on Android, not a full desktop Linux distribution. Avoid missing tools like apt, systemctl, or /home.\n" +
+                "- Default internal storage base path is /sdcard/.\n" +
+                "- If the user's request requires root or privileged commands (such as dumpsys, pm, am, top, ps) and privileges are missing, refuse politely in plain text explaining why.\n" +
+                "- Construct robust, standard shell commands using pipes, find, grep, awk, or curl when necessary.\n" +
                 "<|im_end|>\n<|im_start|>user\n$userInput\n<|im_end|>\n<|im_start|>assistant\n"
     }
 
@@ -490,7 +621,8 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun executeShellCommandInternal(cmd: String): String {
         return try {
-            val finalCmd = "cd '$currentDir' && $cmd"
+            val escapedDir = currentDir.replace("'", "'\\''")
+            val finalCmd = "cd '$escapedDir' && $cmd"
             val process = when {
                 hasRoot -> Runtime.getRuntime().exec(arrayOf("su", "-c", finalCmd))
                 shizukuReady && Shizuku.pingBinder() -> {
