@@ -1,6 +1,3 @@
-import java.io.InputStream
-import java.net.URL
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -21,7 +18,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            // Добавлен x86_64 для запуска на эмуляторе
+            // Added x86_64 for emulator support
             abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
         }
 
@@ -38,9 +35,20 @@ android {
         }
     }
 
+    // --- SIGNING CONFIGURATION FOR RELEASE ---
+    signingConfigs {
+        create("release") {
+            storeFile = file("my-release-key.keystore") 
+            storePassword = "YOUR_STORE_PASSWORD" // <-- Replace with your password
+            keyAlias = "my-key-alias"
+            keyPassword = "YOUR_KEY_PASSWORD"     // <-- Replace with your password
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -80,7 +88,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // Shizuku API для привилегированного ADB-шелла без root
+    // Shizuku API
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
 
@@ -93,34 +101,5 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
 
-tasks.register("downloadModel") {
-    val modelDir = file("src/main/assets")
-    val modelFile = file("src/main/assets/qwen2.5-0.5b-instruct-q4_k_m.gguf")
-    val modelUrl = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
-
-    outputs.file(modelFile)
-
-    doLast {
-        if (!modelFile.exists()) {
-            modelDir.mkdirs()
-            println("=== Downloading Qwen 2.5 0.5B GGUF Model... ===")
-            try {
-                // Явно указываем тип InputStream, чтобы Gradle не ругался
-                URL(modelUrl).openStream().use { input: InputStream ->
-                    modelFile.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                }
-                println("=== Model downloaded successfully! ===")
-            } catch (e: Exception) {
-                println("=== Download failed: ${e.message} ===")
-            }
-        } else {
-            println("=== Model already present in assets ===")
-        }
-    }
-}
-
-tasks.named("preBuild") {
-    dependsOn("downloadModel")
-}
+// The custom `downloadModel` task and `preBuild` dependency have been removed.
+// The app now handles model downloading dynamically via Kotlin (AiViewModel.kt).
