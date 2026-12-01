@@ -39,9 +39,9 @@ android {
     signingConfigs {
         create("release") {
             storeFile = file("my-release-key.keystore") 
-            storePassword = "YOUR_STORE_PASSWORD" // <-- Replace with your password
+            storePassword = "312564" // <-- Replace with your password
             keyAlias = "my-key-alias"
-            keyPassword = "YOUR_KEY_PASSWORD"     // <-- Replace with your password
+            keyPassword = "312564"     // <-- Replace with your password
         }
     }
 
