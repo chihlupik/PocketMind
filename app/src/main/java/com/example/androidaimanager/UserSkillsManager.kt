@@ -59,19 +59,16 @@ class UserSkillsManager(context: Context) {
             val current = (cachedSkills ?: emptyList()).toMutableList()
             current.removeAll { it.name.equals(skill.name, ignoreCase = true) }
             current.add(skill)
+            saveToFile(current)
+        }
+    }
 
-            val jsonArray = JSONArray()
-            current.forEach { item ->
-                val obj = JSONObject().apply {
-                    put("name", item.name)
-                    put("description", item.description)
-                    put("actionType", item.actionType)
-                    put("config", item.config)
-                }
-                jsonArray.put(obj)
-            }
-            skillsFile.writeText(jsonArray.toString(2))
-            cachedSkills = current
+    suspend fun deleteSkill(name: String) = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (cachedSkills == null) loadIntoMemory()
+            val current = (cachedSkills ?: emptyList()).toMutableList()
+            current.removeAll { it.name.equals(name, ignoreCase = true) }
+            saveToFile(current)
         }
     }
 
@@ -80,5 +77,20 @@ class UserSkillsManager(context: Context) {
             if (skillsFile.exists()) skillsFile.delete()
             cachedSkills = emptyList()
         }
+    }
+
+    private fun saveToFile(skills: List<UserSkill>) {
+        val jsonArray = JSONArray()
+        skills.forEach { item ->
+            val obj = JSONObject().apply {
+                put("name", item.name)
+                put("description", item.description)
+                put("actionType", item.actionType)
+                put("config", item.config)
+            }
+            jsonArray.put(obj)
+        }
+        skillsFile.writeText(jsonArray.toString(2))
+        cachedSkills = skills
     }
 }

@@ -5,7 +5,7 @@
 #include <mutex>
 #include <atomic>
 #include <thread>
-#include <algorithm> // Для std::min
+#include <algorithm>
 #include <android/log.h>
 #include <stdexcept>
 #include "llama.cpp/include/llama.h"
@@ -39,7 +39,9 @@ void sendLogToKotlin(JNIEnv* env, jobject listener, const char* message) {
 }
 
 static int pickThreadCount() {
-    return 2;
+    unsigned int cores = std::thread::hardware_concurrency();
+    if (cores < 2) return 2;
+    return (int)std::min(cores, 4u);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -125,7 +127,6 @@ Java_com_example_androidaimanager_AiViewModel_generateNative(
 
         auto prefill_start = std::chrono::high_resolution_clock::now();
 
-        // ФИКС: Обрабатываем префилл кусками по 128 токенов, чтобы можно было прервать
         int chunk_size = 128;
         for (int i = 0; i < (int)tokens.size(); i += chunk_size) {
             if (g_stop.load()) {
@@ -153,10 +154,14 @@ Java_com_example_androidaimanager_AiViewModel_generateNative(
         llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
         llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.92f, 1));
         llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.45f));
+        
+        // FIX: Added llama_vocab_n_tokens(vocab) as the first argument to satisfy the 5-argument signature
+        llama_sampler_chain_add(smpl, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.15f, 0.0f, 0.0f));
+        
         llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
         std::string result_text;
-        const int max_tokens = 150;
+        const int max_tokens = 250;
         int generated_count = 0;
 
         auto gen_start = std::chrono::high_resolution_clock::now();

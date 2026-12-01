@@ -19,20 +19,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -63,23 +65,30 @@ fun getLogColor(log: String): Color {
         log.startsWith("[App]") || log.startsWith("[UI]") -> Color.White
         log.startsWith("[User]") -> Color(0xFF81C784)
         log.startsWith("[AI]") || log.startsWith("[AI Response]") -> Color(0xFF64B5F6)
-        log.startsWith("[Shell]") || log.startsWith("[Direct Exec]") -> Color(0xFFFFB74D)
+        log.startsWith("[Shell]") || log.startsWith("[Direct Exec]") || log.startsWith("[Skill Exec]") -> Color(0xFFFFB74D)
         log.startsWith("[Security]") -> Color.Yellow
         log.startsWith("[Skills]") -> Color(0xFFCE93D8)
         else -> Color.Green
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun AiChatScreen(viewModel: AiViewModel) {
     var userInput by rememberSaveable { mutableStateOf("") }
     var showLogs by rememberSaveable { mutableStateOf(false) }
     var showHistory by rememberSaveable { mutableStateOf(false) }
     var showModelsDialog by rememberSaveable { mutableStateOf(false) }
+    var showSkillsDialog by rememberSaveable { mutableStateOf(false) }
+    var showRunSkillDialog by rememberSaveable { mutableStateOf(false) }
+    
+    // For argument prompt
+    var skillToRun by remember { mutableStateOf<UserSkill?>(null) }
+
     var showDeleteConfirm by rememberSaveable { mutableStateOf(false) }
     var showFullScreenLogs by remember { mutableStateOf(false) }
     var fullScreenText by remember { mutableStateOf<String?>(null) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
 
     val chatListState = rememberLazyListState()
     val logListState = rememberLazyListState()
@@ -92,19 +101,24 @@ fun AiChatScreen(viewModel: AiViewModel) {
     val isRootAvailable by viewModel.isRootAvailable.collectAsState()
     val isShizukuReady by viewModel.isShizukuReady.collectAsState()
     val availableModels by viewModel.availableModels.collectAsState()
+    val currentMode by viewModel.currentMode.collectAsState()
+    val skillsList by viewModel.skillsList.collectAsState()
 
     val isImeVisible = WindowInsets.isImeVisible
 
+    // --- Small log auto-scroll ---
     var wasAtBottomSmall by remember { mutableStateOf(true) }
-    LaunchedEffect(logListState.layoutInfo) {
-        if (!logListState.isScrollInProgress) {
-            val lastVisible = logListState.layoutInfo.visibleItemsInfo.lastOrNull()
-            wasAtBottomSmall = lastVisible == null || lastVisible.index >= logList.size - 2
-        }
+    LaunchedEffect(logListState, showLogs) {
+        if (!showLogs) return@LaunchedEffect
+        snapshotFlow {
+            val info = logListState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            info.totalItemsCount == 0 || lastVisible >= info.totalItemsCount - 1
+        }.collect { atBottom -> wasAtBottomSmall = atBottom }
     }
-    LaunchedEffect(logList.size) {
-        if (wasAtBottomSmall && showLogs) {
-            logListState.animateScrollToItem(logList.size - 1)
+    LaunchedEffect(logList.size, showLogs) {
+        if (showLogs && wasAtBottomSmall && logList.isNotEmpty()) {
+            logListState.scrollToItem(logList.size - 1)
         }
     }
 
@@ -114,22 +128,58 @@ fun AiChatScreen(viewModel: AiViewModel) {
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
 
-        // ВЕРХНЯЯ ПАНЕЛЬ
+        // --- TOP BAR ---
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(if (isAiReady) "Model Ready" else "No Model", style = MaterialTheme.typography.labelMedium, color = if (isAiReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
+                Text(if (isAiReady) "Ready" else "No Model", style = MaterialTheme.typography.labelMedium, color = if (isAiReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
                 Text("Root", style = MaterialTheme.typography.labelMedium, color = if (isRootAvailable) Color(0xFF4CAF50) else Color.Gray)
                 Text("Shizuku", style = MaterialTheme.typography.labelMedium, color = if (isShizukuReady) Color(0xFF2196F3) else Color.Gray)
             }
-            Row {
-                IconButton(onClick = { showModelsDialog = true }) { Icon(Icons.Default.Settings, contentDescription = "Models Manager", tint = MaterialTheme.colorScheme.primary) }
-                IconButton(onClick = { showHistory = true }) { Icon(Icons.Default.Menu, contentDescription = "History") }
-                IconButton(onClick = { showLogs = !showLogs }) { Icon(Icons.Default.List, contentDescription = "Logs", tint = if (showLogs) MaterialTheme.colorScheme.primary else Color.Gray) }
-                IconButton(onClick = { showDeleteConfirm = true }) { Icon(Icons.Default.Delete, contentDescription = "Delete Chat", tint = Color.Red) }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                // Mode Toggle Chip
+                TextButton(
+                    onClick = { viewModel.setMode(if (currentMode == AiMode.CHAT) AiMode.EXECUTE else AiMode.CHAT) },
+                    colors = ButtonDefaults.textButtonColors(contentColor = if (currentMode == AiMode.EXECUTE) Color(0xFFFFB74D) else MaterialTheme.colorScheme.primary)
+                ) {
+                    Text(if (currentMode == AiMode.EXECUTE) "EXEC MODE" else "CHAT MODE", fontSize = 12.sp, style = MaterialTheme.typography.labelMedium)
+                }
+
+                // Overflow Menu
+                Box {
+                    IconButton(onClick = { showOverflowMenu = true }) {
+                        Icon(Icons.Default.MoreVert, contentDescription = "Menu")
+                    }
+                    DropdownMenu(
+                        expanded = showOverflowMenu,
+                        onDismissRequest = { showOverflowMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("AI Models") },
+                            onClick = { showModelsDialog = true; showOverflowMenu = false }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Manage Skills") },
+                            onClick = { showSkillsDialog = true; showOverflowMenu = false }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Chat History") },
+                            onClick = { showHistory = true; showOverflowMenu = false }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (showLogs) "Hide Logs" else "Show Logs") },
+                            onClick = { showLogs = !showLogs; showOverflowMenu = false }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete Chat", color = Color.Red) },
+                            onClick = { showDeleteConfirm = true; showOverflowMenu = false }
+                        )
+                    }
+                }
             }
         }
 
@@ -145,7 +195,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("ИИ не выбран или не скачан. Нажмите кнопку настройки, чтобы скачать модель.", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    Text("ИИ не выбран или не скачан. Нажмите кнопку меню -> AI Models, чтобы скачать модель.", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
                     Spacer(Modifier.width(8.dp))
                     Button(onClick = { showModelsDialog = true }) {
                         Text("Модели")
@@ -154,7 +204,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
             }
         }
 
-        // ЧАТ
+        // --- CHAT LIST ---
         LazyColumn(
             state = chatListState,
             modifier = Modifier
@@ -169,7 +219,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
             }
         }
 
-        // ПОЛЕ ВВОДА
+        // --- INPUT FIELD ---
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -179,10 +229,29 @@ fun AiChatScreen(viewModel: AiViewModel) {
         ) {
             OutlinedTextField(
                 value = userInput, onValueChange = { userInput = it },
-                placeholder = { Text(if (isAiReady) "Type a command or question..." else "Download a model first...") },
+                placeholder = { 
+                    Text(
+                        when {
+                            !isAiReady -> "Download a model first..."
+                            currentMode == AiMode.EXECUTE -> "Describe command to run..."
+                            else -> "Type a message..."
+                        }
+                    ) 
+                },
                 modifier = Modifier.weight(1f), enabled = isAiReady && !isGenerating
             )
             Spacer(Modifier.width(8.dp))
+
+            // Play Button to Run Skills directly
+            IconButton(
+                onClick = { showRunSkillDialog = true },
+                enabled = isAiReady && !isGenerating,
+                modifier = Modifier.size(48.dp)
+            ) {
+                Icon(Icons.Default.PlayArrow, contentDescription = "Run Skill", tint = MaterialTheme.colorScheme.primary)
+            }
+
+            Spacer(Modifier.width(4.dp))
 
             if (isGenerating) {
                 Button(
@@ -201,7 +270,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
             }
         }
 
-        // МАЛЕНЬКОЕ ОКНО ЛОГОВ
+        // --- SMALL LOG WINDOW ---
         if (showLogs && !isImeVisible) {
             Surface(
                 modifier = Modifier
@@ -231,7 +300,147 @@ fun AiChatScreen(viewModel: AiViewModel) {
         }
     }
 
-    // --- ДИАЛОГ УПРАВЛЕНИЯ МОДЕЛЯМИ ---
+    // --- RUN SKILL: SELECT DIALOG ---
+    if (showRunSkillDialog) {
+        Dialog(onDismissRequest = { showRunSkillDialog = false }) {
+            Surface(modifier = Modifier.fillMaxWidth().wrapContentHeight(), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("Run a Skill", style = MaterialTheme.typography.titleLarge)
+                    Spacer(Modifier.height(12.dp))
+                    
+                    if (skillsList.isEmpty()) {
+                        Text("No skills saved yet. Add one in the 3-dot menu.", color = Color.Gray)
+                    } else {
+                        LazyColumn(modifier = Modifier.heightIn(max = 300.dp)) {
+                            items(skillsList) { skill ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().clickable {
+                                        skillToRun = skill
+                                        showRunSkillDialog = false
+                                    }.padding(vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                                    Spacer(Modifier.width(12.dp))
+                                    Column {
+                                        Text(skill.name, style = MaterialTheme.typography.bodyLarge)
+                                        Text(skill.config.optString("command"), style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                                    }
+                                }
+                                Divider(color = Color.LightGray)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- RUN SKILL: ARGUMENTS DIALOG ---
+    if (skillToRun != null) {
+        var args by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { skillToRun = null },
+            title = { Text("Run: ${skillToRun!!.name}") },
+            text = { 
+                Column {
+                    Text("Base command: `${skillToRun!!.config.optString("command")}`", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = args,
+                        onValueChange = { args = it },
+                        label = { Text("Arguments (optional)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.runSkillDirect(skillToRun!!.name, args)
+                    skillToRun = null
+                }) {
+                    Text("Run", color = Color.Green)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { skillToRun = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // --- MANAGE SKILLS DIALOG ---
+    if (showSkillsDialog) {
+        var newSkillName by remember { mutableStateOf("") }
+        var newSkillCmd by remember { mutableStateOf("") }
+
+        Dialog(onDismissRequest = { showSkillsDialog = false }) {
+            Surface(modifier = Modifier.fillMaxWidth().wrapContentHeight(), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Manage Skills", style = MaterialTheme.typography.titleLarge)
+                        IconButton(onClick = { showSkillsDialog = false }) { Icon(Icons.Default.Close, contentDescription = "Close") }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    
+                    OutlinedTextField(
+                        value = newSkillName,
+                        onValueChange = { newSkillName = it },
+                        label = { Text("Skill Name") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = newSkillCmd,
+                        onValueChange = { newSkillCmd = it },
+                        label = { Text("Shell Command") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = { 
+                            if (newSkillName.isNotBlank() && newSkillCmd.isNotBlank()) {
+                                viewModel.addSkillDirect(newSkillName, newSkillCmd)
+                                newSkillName = ""; newSkillCmd = ""
+                            }
+                        },
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text("Add Skill")
+                    }
+
+                    Divider(modifier = Modifier.padding(vertical = 12.dp))
+                    
+                    if (skillsList.isEmpty()) {
+                        Text("No skills saved yet.", style = MaterialTheme.typography.bodyMedium, color = Color.Gray)
+                    } else {
+                        LazyColumn(modifier = Modifier.heightIn(max = 250.dp)) {
+                            items(skillsList) { skill ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(skill.name, style = MaterialTheme.typography.titleSmall)
+                                        Text(skill.config.optString("command"), style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                                    }
+                                    IconButton(onClick = { viewModel.deleteSkillDirect(skill.name) }) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color.Red)
+                                    }
+                                }
+                                Divider(color = Color.LightGray)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- MODELS DIALOG ---
     if (showModelsDialog) {
         Dialog(onDismissRequest = { showModelsDialog = false }) {
             Surface(modifier = Modifier.fillMaxWidth().wrapContentHeight(), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface) {
@@ -294,7 +503,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
         }
     }
 
-    // --- ПОЛНОЭКРАННЫЙ ПРОСМОТР ЛОГОВ ---
+    // --- FULL SCREEN LOGS ---
     if (showFullScreenLogs) {
         val clipboardManager = LocalClipboardManager.current
         val vScroll = rememberScrollState()
@@ -302,20 +511,27 @@ fun AiChatScreen(viewModel: AiViewModel) {
 
         var wasAtBottomFull by remember { mutableStateOf(true) }
 
-        LaunchedEffect(Unit) {
-            snapshotFlow { vScroll.maxValue }.first { it > 0 }
-            vScroll.scrollTo(vScroll.maxValue)
+        LaunchedEffect(showFullScreenLogs) {
+            if (!showFullScreenLogs) return@LaunchedEffect
+            withFrameNanos { }
+            if (vScroll.maxValue > 0) vScroll.scrollTo(vScroll.maxValue)
             wasAtBottomFull = true
         }
 
-        LaunchedEffect(vScroll.value) {
-            if (!vScroll.isScrollInProgress) {
-                wasAtBottomFull = vScroll.value >= vScroll.maxValue - 100
-            }
+        LaunchedEffect(showFullScreenLogs) {
+            if (!showFullScreenLogs) return@LaunchedEffect
+            snapshotFlow { Triple(vScroll.value, vScroll.maxValue, vScroll.isScrollInProgress) }
+                .collect { (value, max, scrolling) ->
+                    if (!scrolling && max > 0) {
+                        wasAtBottomFull = value >= max - 50
+                    }
+                }
         }
-        LaunchedEffect(logList.size) {
-            if (wasAtBottomFull) {
-                vScroll.animateScrollTo(vScroll.maxValue)
+
+        LaunchedEffect(logList.size, showFullScreenLogs) {
+            if (showFullScreenLogs && wasAtBottomFull) {
+                withFrameNanos { }
+                if (vScroll.maxValue > 0) vScroll.scrollTo(vScroll.maxValue)
             }
         }
 
@@ -356,7 +572,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
         }
     }
 
-    // --- ПОЛНОЭКРАННЫЙ ПРОСМОТР СООБЩЕНИЯ ---
+    // --- FULL SCREEN MESSAGE ---
     if (fullScreenText != null) {
         val clipboardManager = LocalClipboardManager.current
         Dialog(onDismissRequest = { fullScreenText = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -385,7 +601,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
         }
     }
 
-    // --- ДИАЛОГ ПОДТВЕРЖДЕНИЯ КОМАНДЫ ---
+    // --- APPROVAL DIALOG ---
     if (pendingCommand != null) {
         AlertDialog(
             onDismissRequest = { viewModel.cancelCommand() },
@@ -396,7 +612,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
         )
     }
 
-    // --- ДИАЛОГ УДАЛЕНИЯ ЧАТА ---
+    // --- DELETE CHAT DIALOG ---
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
@@ -407,7 +623,7 @@ fun AiChatScreen(viewModel: AiViewModel) {
         )
     }
 
-    // --- ИСТОРИЯ ЧАТОВ ---
+    // --- HISTORY DIALOG ---
     if (showHistory) {
         var isSelectionMode by remember { mutableStateOf(false) }
         var selectedChatIds by remember { mutableStateOf(setOf<String>()) }
@@ -476,24 +692,45 @@ fun AiChatScreen(viewModel: AiViewModel) {
 @Composable
 fun MessageBubble(message: ChatMessage, onExpand: (String) -> Unit) {
     val isUser = message.role == ChatRole.USER
-    val cleanText = message.text.replace("```shell", "").replace("```", "").trim()
-    val lineCount = cleanText.lines().size
-    val charCount = cleanText.length
-    val showExpandButton = lineCount > 6 || charCount > 150 || message.text.contains("Exception")
+    val style = MaterialTheme.typography.bodyMedium
+    val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
+
+    val availableWidthPx = with(density) { (320.dp - 20.dp).roundToPx() }
+
+    val showExpandButton = remember(message.text, availableWidthPx) {
+        val layout = textMeasurer.measure(
+            text = AnnotatedString(message.text),
+            style = style,
+            constraints = Constraints(maxWidth = availableWidthPx)
+        )
+        layout.lineCount > 6
+    }
 
     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = if (isUser) Alignment.CenterEnd else Alignment.CenterStart) {
-        Surface(color = if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp), modifier = Modifier.widthIn(max = 320.dp)) {
+        Surface(
+            color = if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.widthIn(max = 320.dp)
+        ) {
             Column(modifier = Modifier.padding(10.dp)) {
+                SelectionContainer {
+                    Text(
+                        text = message.text,
+                        style = style,
+                        maxLines = if (showExpandButton) 6 else Int.MAX_VALUE,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 if (showExpandButton) {
-                    SelectionContainer {
-                        Text(text = message.text, style = MaterialTheme.typography.bodyMedium, maxLines = 6, overflow = TextOverflow.Ellipsis)
-                    }
                     Spacer(modifier = Modifier.height(4.dp))
-                    TextButton(onClick = { onExpand(message.text) }, contentPadding = PaddingValues(0.dp), modifier = Modifier.height(24.dp)) {
+                    TextButton(
+                        onClick = { onExpand(message.text) },
+                        contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier.height(24.dp)
+                    ) {
                         Text("Expand", fontSize = 12.sp)
                     }
-                } else {
-                    Text(text = message.text, style = MaterialTheme.typography.bodyMedium)
                 }
             }
         }

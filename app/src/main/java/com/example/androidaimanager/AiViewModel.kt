@@ -1,6 +1,7 @@
 package com.example.androidaimanager
 
 import android.app.Application
+import android.content.Context
 import android.content.pm.PackageManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -27,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
 
 enum class ChatRole { USER, BOT, SYSTEM }
+enum class AiMode { CHAT, EXECUTE }
 
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
@@ -50,6 +52,7 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
     private val chatHistoryManager = ChatHistoryManager(application)
     private val userSkillsManager = UserSkillsManager(application)
     private val logsFile = File(application.filesDir, "pocketmind_logs.txt")
+    private val prefs = application.getSharedPreferences("pocketmind_prefs", Context.MODE_PRIVATE)
 
     private val _chatMessages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val chatMessages: StateFlow<List<ChatMessage>> = _chatMessages
@@ -70,6 +73,12 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isGenerating = MutableStateFlow(false)
     val isGenerating: StateFlow<Boolean> = _isGenerating
+
+    private val _currentMode = MutableStateFlow(AiMode.CHAT)
+    val currentMode: StateFlow<AiMode> = _currentMode
+
+    private val _skillsList = MutableStateFlow<List<UserSkill>>(emptyList())
+    val skillsList: StateFlow<List<UserSkill>> = _skillsList
 
     private val _isRootAvailable = MutableStateFlow(false)
     val isRootAvailable: StateFlow<Boolean> = _isRootAvailable
@@ -115,9 +124,6 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
     private var hasRoot = false
     private var shizukuReady = false
 
-    private var lastCommand: String? = null
-    private var sameCommandCount = 0
-
     init {
         try {
             loadLogsFromFile()
@@ -134,6 +140,8 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
             updateModelStatuses()
             tryAutoLoadAnyModel()
             loadHistoryAndStartNewChat()
+            
+            viewModelScope.launch { _skillsList.value = userSkillsManager.getAllSkills() }
         } catch (e: Throwable) {
             addLog("[App] FATAL: ${e.localizedMessage}")
         }
@@ -150,6 +158,11 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setMode(mode: AiMode) {
+        _currentMode.value = mode
+        addLog("[UI] Switched to ${mode.name} mode")
+    }
+
     private fun updateModelStatuses() {
         val filesDir = getApplication<Application>().filesDir
         val updated = _availableModels.value.map { model ->
@@ -161,10 +174,19 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun tryAutoLoadAnyModel() {
         val filesDir = getApplication<Application>().filesDir
-        // Исправлено с model.fileName на it.fileName
-        val downloadedModel = _availableModels.value.find { File(filesDir, it.fileName).exists() }
-        if (downloadedModel != null) {
-            loadModel(downloadedModel.fileName)
+        val lastFile = prefs.getString("last_model_file", null)
+
+        val lastDownloaded = lastFile?.let { f ->
+            _availableModels.value.find {
+                it.fileName == f && File(filesDir, it.fileName).let { file -> file.exists() && file.length() > 0 }
+            }
+        }
+        val target = lastDownloaded
+            ?: _availableModels.value.find { File(filesDir, it.fileName).exists() }
+
+        if (target != null) {
+            addLog("[App] Auto-loading model: ${target.fileName}")
+            loadModel(target.fileName)
         } else {
             addLog("[App] No models downloaded yet. Please download a model from the menu.")
             _isAiReady.value = false
@@ -241,6 +263,9 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
             if (file.exists()) {
                 file.delete()
                 addLog("[App] Deleted model file: $fileName")
+                if (prefs.getString("last_model_file", null) == fileName) {
+                    prefs.edit().remove("last_model_file").apply()
+                }
                 if (_isAiReady.value) {
                     freeModelNative()
                     _isAiReady.value = false
@@ -264,7 +289,10 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
 
             _isAiReady.value = try {
                 val success = initModelNative(modelFile.absolutePath)
-                if (success) addLog("[App] Model initialized successfully") else addLog("[App] Model init failed")
+                if (success) {
+                    prefs.edit().putString("last_model_file", fileName).apply()
+                    addLog("[App] Model initialized successfully")
+                } else addLog("[App] Model init failed")
                 success
             } catch (e: Throwable) {
                 addLog("[App] Native init error: ${e.localizedMessage}")
@@ -344,9 +372,13 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             addLog("[Shell] Executing approved command: $cmd")
             updateLastBotMessage("Executing: $cmd", currentSession.id)
-            val result = executeShellCommandInternal(cmd)
-            addLog("[Shell] Output:\n$result")
-            appendMessage(ChatRole.BOT, result)
+            if (cmd.trim().startsWith("http ", ignoreCase = true)) {
+                executeHttpInternal(cmd.trim())
+            } else {
+                val result = executeShellCommandInternal(cmd)
+                addLog("[Shell] Output:\n$result")
+                appendMessage(ChatRole.BOT, result)
+            }
         }
     }
 
@@ -394,56 +426,77 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun processCommand(input: String) {
         val trimmedInput = input.trim()
-        if (trimmedInput.isEmpty()) return
-
-        if (_isGenerating.value) {
-            addLog("[UI] Ignored input: engine is still busy")
-            return
-        }
+        if (trimmedInput.isEmpty() || _isGenerating.value) return
 
         addLog("[User] $trimmedInput")
-        lastCommand = null; sameCommandCount = 0
         appendMessage(ChatRole.USER, trimmedInput)
 
-        val directCommands = listOf("dumpsys", "logcat", "pm ", "am ", "settings ", "getprop", "cat ", "ls ", "find ", "grep ", "wc ", "head ", "tail ", "df ", "du ", "top ", "ps ", "netstat ", "ip ", "ping ", "exec ", "sh ", "curl ")
-        val isDirectCommand = directCommands.any { trimmedInput.startsWith(it, ignoreCase = false) } || trimmedInput.startsWith("`") || trimmedInput.contains(" | ")
-
-        when {
-            isDirectCommand -> {
-                val cleanCmd = trimmedInput.removePrefix("exec ").removePrefix("sh ").replace("`", "")
-                handleShell(cleanCmd, "[Direct Exec]")
+        // Direct execution escape hatch (e.g. "!ls -la")
+        if (trimmedInput.startsWith("!")) {
+            val directCmd = trimmedInput.substring(1).trim()
+            if (directCmd.isNotEmpty()) {
+                handleShell(directCmd, "[Direct Exec]")
+                return
             }
-            trimmedInput.startsWith("cd ", ignoreCase = true) -> handleCd(trimmedInput.substring(3).trim())
-            trimmedInput.equals("pwd", ignoreCase = true) -> appendMessage(ChatRole.BOT, currentDir)
-            trimmedInput.equals("list skills", ignoreCase = true) || trimmedInput.equals("skills", ignoreCase = true) -> handleListSkills()
-            trimmedInput.equals("clear skills", ignoreCase = true) -> handleClearSkills()
-            trimmedInput.startsWith("learn skill ", ignoreCase = true) -> handleLearnSkill(trimmedInput.substring(12).trim())
-            trimmedInput.startsWith("use skill ", ignoreCase = true) -> handleUseSkill(trimmedInput.substring(10).trim())
-            else -> sendPromptToLlama(trimmedInput)
         }
+
+        sendPromptToLlama(trimmedInput)
+    }
+
+    fun runSkillDirect(skillName: String, args: String) {
+        val skill = _skillsList.value.find { it.name == skillName }
+        if (skill == null) {
+            appendMessage(ChatRole.BOT, "Skill '$skillName' not found.")
+            return
+        }
+        val baseCmd = skill.config.optString("command", "")
+        val finalCmd = if (args.isNotBlank()) "$baseCmd $args" else baseCmd
+        
+        addLog("[Skills] Running skill from UI: $skillName")
+        handleShell(finalCmd, "[Skill Exec]")
     }
 
     private suspend fun buildPrompt(userInput: String): String {
         val privilegeText = when {
-            hasRoot -> "ROOT = YES, SHIZUKU = YES"
-            shizukuReady -> "ROOT = NO, SHIZUKU = YES"
-            else -> "ROOT = NO, SHIZUKU = NO"
+            hasRoot -> "ROOT=YES SHIZUKU=YES"
+            shizukuReady -> "ROOT=NO SHIZUKU=YES"
+            else -> "ROOT=NO SHIZUKU=NO"
         }
-        val skills = userSkillsManager.getAllSkills()
-        val skillsBlock = if (skills.isEmpty()) "User skills: none.\n" else "User skills: ${skills.joinToString(", ") { it.name }}.\nIMPORTANT: If user asks to use a skill, reply EXACTLY: EXEC: use skill <name> [args]\n"
 
-        return "<|im_start|>system\n" +
-                "You are PocketMind, an intelligent AI shell assistant running inside a local environment on Android.\n" +
-                "Privileges: $privilegeText\n$skillsBlock\n" +
-                "You operate in two modes:\n" +
-                "1. CONVERSATION: For greetings, explanations, questions, or general discussions, reply with standard conversational text in the user's language. NEVER use the EXEC: prefix.\n" +
-                "2. EXECUTION: When the user requests a practical action or system check, output ONLY ONE line starting with the exact prefix 'EXEC: ' followed by a valid Unix/Toybox shell command suitable for Android.\n\n" +
-                "GUIDELINES:\n" +
-                "- You are on Android, not a full desktop Linux distribution. Avoid missing tools like apt, systemctl, or /home.\n" +
-                "- Default internal storage base path is /sdcard/.\n" +
-                "- If the user's request requires root or privileged commands (such as dumpsys, pm, am, top, ps) and privileges are missing, refuse politely in plain text explaining why.\n" +
-                "- Construct robust, standard shell commands using pipes, find, grep, awk, or curl when necessary.\n" +
-                "<|im_end|>\n<|im_start|>user\n$userInput\n<|im_end|>\n<|im_start|>assistant\n"
+        val historyStr = StringBuilder()
+        if (_currentMode.value == AiMode.CHAT) {
+            val history = _chatMessages.value
+                .filter { it.role == ChatRole.USER || it.role == ChatRole.BOT }
+                .dropLast(2)
+                .takeLast(2)
+
+            history.forEach { msg ->
+                val role = if (msg.role == ChatRole.USER) "user" else "assistant"
+                historyStr.append("<|im_start|>$role\n${msg.text}\n<|im_end|>\n")
+            }
+        }
+
+        return if (_currentMode.value == AiMode.CHAT) {
+            // CHAT MODE
+            "<|im_start|>system\n" +
+            "You are a helpful AI assistant running on an Android phone. " +
+            "Answer the user's questions naturally and concisely in their language. " +
+            "If the user asks you to perform a system action or execute a command, you MUST reply: 'Please switch to EXECUTE mode to run commands.' " +
+            "Never give instructions for Windows, macOS, or desktop Linux.\n" +
+            "<|im_end|>\n" +
+            historyStr.toString() +
+            "<|im_start|>user\n$userInput\n<|im_end|>\n<|im_start|>assistant\n"
+        } else {
+            // EXECUTE MODE
+            "<|im_start|>system\n" +
+            "You are an Android shell command generator. Privileges: $privilegeText\n" +
+            "Convert the user's request into a single, valid Android/Toybox shell command.\n" +
+            "Output ONLY the command. No markdown, no explanations, no conversational text.\n" +
+            "Use absolute paths (e.g., /sdcard/Download) instead of 'cd' whenever possible.\n" + // <--- NEW LINE
+            "If a privileged task is requested and privileges are missing, output: ERROR: Privileges required.\n" +
+            "If the request is a question or impossible via shell, output: ERROR: Not a shell command.\n" +
+            "<|im_end|>\n<|im_start|>user\n$userInput\n<|im_end|>\n<|im_start|>assistant\n"
+        }
     }
 
     private fun sendPromptToLlama(userInput: String) {
@@ -479,6 +532,12 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
+                if (trimmed.isBlank() || trimmed == "..." || trimmed == "[...]") {
+                    addLog("[AI] Model returned empty/placeholder response")
+                    updateLastBotMessage("(The AI is confused or has nothing to add.)", targetSessionId)
+                    return@launch
+                }
+
                 if (trimmed.startsWith("```")) {
                     val firstLineEnd = trimmed.indexOf("\n"); val lastTicks = trimmed.lastIndexOf("```")
                     if (firstLineEnd != -1 && lastTicks > firstLineEnd) trimmed = trimmed.substring(firstLineEnd, lastTicks).trim()
@@ -486,9 +545,12 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
 
                 addLog("[AI Response] $trimmed")
 
-                if (trimmed.lowercase().startsWith("exec:")) {
-                    val cmd = trimmed.substring(5).trim().lines().first().trim()
-                    if (cmd.isNotEmpty()) executeCommandWithLoopProtection(cmd, targetSessionId) else updateLastBotMessage("(empty command)", targetSessionId)
+                if (_currentMode.value == AiMode.EXECUTE) {
+                    if (trimmed.startsWith("ERROR:")) {
+                        updateLastBotMessage("Model refused: ${trimmed.removePrefix("ERROR:").trim()}", targetSessionId)
+                    } else {
+                        executeCommandWithLoopProtection(trimmed, targetSessionId)
+                    }
                 } else {
                     updateLastBotMessage(trimmed.ifBlank { "(empty response)" }, targetSessionId)
                 }
@@ -543,17 +605,10 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
             addLog("[Security] Blocked privileged command: $cmd")
             updateLastBotMessage("Access Denied: `$cmd` requires Root or Shizuku.", targetSessionId); return
         }
-        if (cmd.contains("sudo ") || (cmd.contains("chmod ") && cmd.contains("/sys"))) {
+        if (cmd.contains("sudo ")) {
             addLog("[Security] Blocked Linux command: $cmd")
-            updateLastBotMessage("`$cmd` won't work on Android.", targetSessionId); return
+            updateLastBotMessage("`sudo` won't work on Android.", targetSessionId); return
         }
-        if (cmd == lastCommand) {
-            sameCommandCount++
-            if (sameCommandCount >= 2) {
-                addLog("[Security] Blocked loop command: $cmd")
-                updateLastBotMessage("`$cmd` already ran.", targetSessionId); return
-            }
-        } else { lastCommand = cmd; sameCommandCount = 1 }
 
         addLog("[AI] Proposed command: $cmd")
         updateLastBotMessage("Waiting for approval to execute:\n`$cmd`", targetSessionId)
@@ -563,14 +618,42 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun handleCd(target: String) {
-        val candidate = File(currentDir, target).canonicalFile
-        if (!candidate.isDirectory || !candidate.canExecute()) {
-            appendMessage(ChatRole.BOT, "Access denied: $target"); return
+    private suspend fun executeHttpInternal(cmd: String) = withContext(Dispatchers.IO) {
+        val parts = cmd.split(" ", limit = 4)
+        if (parts.size < 3) {
+            val msg = "Usage: http GET <url> | http POST <url> <body>"
+            addLog("[HTTP] $msg")
+            appendMessage(ChatRole.BOT, msg)
+            return@withContext
         }
-        currentDir = candidate.absolutePath
-        addLog("[Shell] Changed dir to: $currentDir")
-        appendMessage(ChatRole.BOT, "Directory changed to: $currentDir")
+        val method = parts[1].uppercase()
+        val urlStr = parts[2]
+        val body = if (parts.size > 3) parts[3] else null
+
+        try {
+            val conn = URL(urlStr).openConnection() as HttpURLConnection
+            conn.requestMethod = method
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 30_000
+            conn.setRequestProperty("User-Agent", "PocketMind/1.0")
+            if (body != null && method in listOf("POST", "PUT", "PATCH")) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            }
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            conn.disconnect()
+
+            val shown = if (raw.length > 3000) raw.take(3000) + "\n...[truncated]" else raw
+            addLog("[HTTP] $method $urlStr -> $code (${raw.length} bytes)")
+            appendMessage(ChatRole.BOT, "HTTP $code\n$shown")
+        } catch (e: Exception) {
+            addLog("[HTTP] Error: ${e.localizedMessage}")
+            appendMessage(ChatRole.BOT, "HTTP error: ${e.localizedMessage}")
+        }
     }
 
     private fun handleShell(command: String, logPrefix: String) {
@@ -578,44 +661,21 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
         updateLastBotMessage("Waiting for approval to execute:\n`$command`", currentSession.id); _pendingCommand.value = command
     }
 
-    private fun handleListSkills() {
+    fun addSkillDirect(name: String, cmd: String) {
         viewModelScope.launch {
-            val skills = userSkillsManager.getAllSkills()
-            addLog("[Skills] Listed ${skills.size} skills")
-            appendMessage(ChatRole.BOT, if (skills.isEmpty()) "No skills learned yet." else "Skills:\n" + skills.joinToString("\n") { "• ${it.name}" })
+            userSkillsManager.addSkill(UserSkill(name, "Shell command skill", "shell", JSONObject().put("command", cmd)))
+            _skillsList.value = userSkillsManager.getAllSkills()
+            addLog("[Skills] Added skill: $name -> $cmd")
+            appendMessage(ChatRole.BOT, "Skill '$name' saved successfully.")
         }
     }
 
-    private fun handleClearSkills() {
+    fun deleteSkillDirect(name: String) {
         viewModelScope.launch {
-            userSkillsManager.clearAllSkills()
-            addLog("[Skills] Cleared all skills")
-            appendMessage(ChatRole.BOT, "All skills deleted.")
-        }
-    }
-
-    private fun handleLearnSkill(content: String) {
-        val parts = content.split(" ", limit = 2)
-        if (parts.size < 2) {
-            appendMessage(ChatRole.BOT, "Format: learn skill <name> <cmd>"); return
-        }
-        viewModelScope.launch {
-            userSkillsManager.addSkill(UserSkill(parts[0], "Shell command skill", "shell", JSONObject().put("command", parts[1])))
-            addLog("[Skills] Learned new skill: ${parts[0]}")
-            appendMessage(ChatRole.BOT, "Learned skill '${parts[0]}'")
-        }
-    }
-
-    private fun handleUseSkill(input: String) {
-        val parts = input.split(" ", limit = 2)
-        viewModelScope.launch {
-            val found = userSkillsManager.getAllSkills().find { it.name.equals(parts[0], ignoreCase = true) }
-            if (found == null) {
-                appendMessage(ChatRole.BOT, "Skill not found."); return@launch
-            }
-            val finalCmd = if (parts.size > 1) "${found.config.optString("command", "")} ${parts[1]}" else found.config.optString("command", "")
-            addLog("[Skills] Proposed skill execution: $finalCmd")
-            updateLastBotMessage("Waiting for approval to execute skill:\n`$finalCmd`", currentSession.id); _pendingCommand.value = finalCmd
+            userSkillsManager.deleteSkill(name)
+            _skillsList.value = userSkillsManager.getAllSkills()
+            addLog("[Skills] Deleted skill: $name")
+            appendMessage(ChatRole.BOT, "Skill '$name' deleted.")
         }
     }
 
@@ -668,7 +728,7 @@ class AiViewModel(application: Application) : AndroidViewModel(application) {
             val exitCode = process.exitValue()
             when {
                 exitCode != 0 && output.isBlank() -> "Command failed (exit $exitCode)"
-                output.isBlank() -> "Executed successfully with empty output."
+                output.isBlank() -> "Command executed successfully, but returned no output (e.g., the folder is empty)." // <--- NEW MESSAGE
                 else -> {
                     val res = output.toString().trim()
                     if (totalChars > 3000) "$res\n\n...[Output truncated at 3000 chars to prevent OOM]" else res
